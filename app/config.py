@@ -6,7 +6,7 @@ from gi.repository import GLib
 DEFAULT_CONFIG = {
     "show_sidebar": True,
     "volume_level": 100,  # keep 0-100 consistently, or store 0.0-1.0 everywhere
-    "play_on_open": False,
+    "trim_silence": True,
 }
 
 
@@ -14,9 +14,9 @@ class ConfigStore:
 
     SETTINGS_SCHEMA = [
     {
-        "key": "play_on_open",
-        "title": "Play on open",
-        "subtitle": "Opening a track from a file manager replaces the track currently playing. Does not effect tracks added via drag and drop.",
+        "key": "trim_silence",
+        "title": "Trim silence from end of tracks",
+        "subtitle": "(Only affects tracks added after changing this setting).",
         "type": "bool",
     },
 ]

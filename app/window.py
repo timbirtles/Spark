@@ -1,15 +1,27 @@
 import os
-import json
 import random
+from datetime import timedelta
+import itertools
 from gi.repository import Gtk, Adw, Gst, GLib, Gdk, Gio
 from showinfm import show_in_file_manager
 import utils
 from widgets import TrackRow
 from config import ConfigStore
+from concurrent.futures import ThreadPoolExecutor
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def resolve_app_asset(filename: str) -> str:
+    if os.path.isabs(filename):
+        return filename
+    return os.path.join(APP_DIR, filename)
 
 class MusicPlayerWindow(Adw.ApplicationWindow):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._batch_buffers = {}
+        self._pending_batch_generation =  0
+        self._io_executor = ThreadPoolExecutor(max_workers=6)  # Background worker that handles waveform generation
         
         self.set_title("Spark")
         self.set_default_size(850, 500)
@@ -24,6 +36,9 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         self.current_track_index = -1
         self.repeat_current = False
         self.art_file_path = None
+
+        self._track_uid_counter = itertools.count(1)
+        self.consumed_track_ids = set()
         
         self.waveform_peaks = []
         self.track_duration = 0 
@@ -64,8 +79,8 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-        queue_group = Adw.PreferencesGroup(title="Play Queue")
-        self.left_panel.append(queue_group)
+        self.queue_group = Adw.PreferencesGroup(title="Play Queue")
+        self.left_panel.append(self.queue_group)
 
         scrolled_window = Gtk.ScrolledWindow()
         scrolled_window.set_vexpand(True)
@@ -78,6 +93,7 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
 
         self.queue_overlay = Gtk.Overlay()
         self.queue_overlay.set_child(scrolled_window)
+        self.queue_group.add(self.queue_overlay)
 
         self.placeholder_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.placeholder_box.set_valign(Gtk.Align.CENTER)
@@ -87,15 +103,14 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         placeholder_icon = Gtk.Image.new_from_icon_name("spark-list-add")
         placeholder_icon.set_pixel_size(32)
         
-        placeholder_label = Gtk.Label(label="Add tracks by clicking here\nor drag and drop")
+        placeholder_label = Gtk.Label(label="Click to add tracks\nor drag and drop")
         placeholder_label.set_justify(Gtk.Justification.CENTER)
         placeholder_label.set_wrap(True)
         
         self.placeholder_box.append(placeholder_icon)
         self.placeholder_box.append(placeholder_label)
         
-        queue_group.add(self.queue_overlay)
-
+        
         placeholder_click = Gtk.GestureClick.new()
         placeholder_click.set_button(1)
         placeholder_click.connect("pressed", lambda gesture, n_press, x, y: self.on_open_file(None))
@@ -135,7 +150,7 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
 
         self.albumart_frame.set_child(self.albumart)
         right_panel.append(self.albumart_frame)
-        self._set_albumart_icon("spark-face-worried", 200)
+        self.update_artwork_to_app_logo()
 
         timeline_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         timeline_container.set_hexpand(False)
@@ -343,8 +358,9 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
     def on_file_selected(self, dialog, result):
         try:
             file = dialog.open_finish(result)
-            if file:
-                self.add_track_to_queue(file.get_path())
+            path = file.get_path() if file else None
+            if path:
+                self.enqueue_files([path])
         except Exception as e:
             print(f"Error selecting file: {e}")
 
@@ -361,19 +377,30 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         )
         self.albumart.set_paintable(paintable)
 
-    def update_artwork_from_directory(self, image_widget, audio_file_path, target_size=200):
+
+    def update_artwork_to_app_logo(self):
+        path = "spark-logo.png"
+        self.update_artwork_from_image(path, self.albumart)
+
+    def update_artwork_from_image(self, path, image_widget):
+        resolved_path = resolve_app_asset(path)
+        try:
+            texture = Gdk.Texture.new_from_filename(resolved_path)
+            image_widget.set_paintable(texture)
+            self.art_file_path = Gio.File.new_for_path(resolved_path).get_uri()
+            return True
+        except Exception as e:
+            print(f"Failed to load image file {resolved_path}: {e}")
+            return False
+
+    def update_artwork_from_track_directory(self, image_widget, audio_file_path, target_size=200):
         art_file_path = utils.get_directory_art_path(audio_file_path)
-        if art_file_path:
-            try:
-                texture = Gdk.Texture.new_from_filename(art_file_path)
-                image_widget.set_paintable(texture)
-                self.art_file_path = Gio.File.new_for_path(art_file_path).get_uri()
-                return
-            except Exception as e:
-                print(f"Failed to load image file {art_file_path}: {e}")
+        if art_file_path and self.update_artwork_from_image(art_file_path, image_widget):
+            return
 
         self.art_file_path = None
         self._set_albumart_icon("spark-image-missing", target_size)
+
 
     def render_waveform(self, drawing_area, cr, width, height):
         if not self.waveform_peaks:
@@ -424,12 +451,14 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         if not self.is_playing:
             return True
 
+        # Update UI when track first loaded
         if self.track_duration <= 0:
             success, duration = self.player.query_duration(Gst.Format.TIME)
             if success:
                 self.track_duration = duration
 
         success, position = self.player.query_position(Gst.Format.TIME)
+        limit = 0
         if success:
             self.current_position = position
             self.waveform_area.queue_draw()
@@ -445,7 +474,7 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
                 return True
 
         self.current_time_label.set_text(utils.format_time_string(self.current_position))
-        remaining_nanos = max(0, self.track_duration - self.current_position)
+        remaining_nanos = max(0, limit - self.current_position)
         self.remaining_time_label.set_text(f"-{utils.format_time_string(remaining_nanos)}")
         return True
 
@@ -465,6 +494,104 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
     def update_play_button(self, can_toggle):
         self.play_btn.set_sensitive(can_toggle)
 
+    def enqueue_files(self, file_paths):
+        paths = [p for p in file_paths if p]
+        if not paths:
+            return
+
+        self._pending_batch_generation += 1
+        gen = self._pending_batch_generation
+        self._batch_buffers[gen] = {
+            "next_idx": 0,
+            "ready": {},
+            "total": len(paths),
+        }
+
+        trim_silence = bool(self.config.get("trim_silence"))
+
+        def _prepare_one(idx, file_path):
+            if gen != self._pending_batch_generation:
+                return
+            try:
+                meta = utils.get_track_metadata(file_path)
+                waveform = utils.generate_track_waveform_shape(file_path)
+                meta["path"] = file_path
+                meta["waveform"] = waveform
+
+                cut_mark_seconds = meta["duration"]
+                if trim_silence and len(waveform) > 0:
+                    silence_threshold = 0.03
+                    for w_idx in range(len(waveform) - 1, -1, -1):
+                        if waveform[w_idx] > silence_threshold:
+                            cut_mark_seconds = meta["duration"] * ((w_idx + 1) / len(waveform))
+                            break
+                meta["playable_duration_limit"] = int(cut_mark_seconds * Gst.SECOND)
+
+                GLib.idle_add(self._commit_ordered_track, gen, idx, meta)
+            except Exception as exc:
+                print(f"Failed to prepare {file_path}: {exc}")
+                GLib.idle_add(self._commit_ordered_track, gen, idx, None)
+
+        for idx, file_path in enumerate(paths):
+            self._io_executor.submit(_prepare_one, idx, file_path)
+
+
+    def _commit_ordered_track(self, gen, idx, meta):
+        if gen != self._pending_batch_generation:
+            return False
+
+        buf = self._batch_buffers.get(gen)
+        if not buf:
+            return False
+
+        buf["ready"][idx] = meta
+        committed_any = False
+
+        while buf["next_idx"] in buf["ready"]:
+            track_metadata = buf["ready"].pop(buf["next_idx"])
+            buf["next_idx"] += 1
+
+            if track_metadata is None:
+                continue
+            
+            track_metadata["uid"] = next(self._track_uid_counter)
+            first_new_index = len(self.queue)
+            self.queue.append(track_metadata)
+            row = TrackRow(track_metadata["path"], self)
+            self.queue_listbox.append(row)
+            if self.shuffle_enabled:
+                self.shuffled_indices.append(len(self.queue) - 1)
+
+            if self.current_track_index == -1:
+                self.play_track_at_index(first_new_index)
+            else:
+                self.update_queue_length_label()
+            committed_any = True
+
+        if buf["next_idx"] >= buf["total"]:
+            self._batch_buffers.pop(gen, None)
+
+        if committed_any:
+            self.determine_and_update_seek_options()
+            self._notify_mpris()
+        return False
+
+    def update_queue_length_label(self):
+        remaining_seconds = 0.0
+        for idx in self._candidate_remaining_indices():
+            track = self.queue[idx]
+            if track["uid"] in self.consumed_track_ids:
+                continue
+            remaining_seconds += self._track_duration_seconds(track)
+
+        if remaining_seconds <= 0:
+            self.queue_group.set_description("")
+            return
+
+        formatted = str(timedelta(seconds=int(round(remaining_seconds))))
+        self.queue_group.set_description(f"Remainig queue length: {formatted}")
+
+
     def play_track_at_index(self, index):
         if index < 0 or index >= len(self.queue):
             self.player.set_state(Gst.State.NULL)
@@ -473,11 +600,14 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
             self.current_track_index = -1
             self.current_time_label.set_text("")
             self.remaining_time_label.set_text("")
+            self.update_queue_length_label()
             self.update_seek_buttons(False, False)
             self._notify_mpris()
             return
             
         self.current_track_index = index
+        self._mark_track_consumed(index)
+        self.update_queue_length_label()
         track_info = self.queue[index]
         file_path = track_info["path"]
 
@@ -510,7 +640,7 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         self.play_btn.set_icon_name("spark-media-playback-pause")
         self.is_playing = True
         self.update_play_button(True)
-        self.update_artwork_from_directory(self.albumart, file_path, target_size=200)
+        self.update_artwork_from_track_directory(self.albumart, file_path, target_size=200)
         self._notify_mpris()
 
         self.determine_and_update_seek_options()
@@ -529,13 +659,16 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
     def clear_queue(self):
         self.queue.clear()
         self.queue_listbox.remove_all()
+        self._batch_buffers.clear()
         self.player.set_state(Gst.State.NULL)
         self.current_track_index = -1
         self.title_label.set_text("No track loaded")
+        self.consumed_track_ids.clear()
+        self.update_queue_length_label()
         self.subtitle_label.set_text("")
         self.current_time_label.set_text("")
         self.remaining_time_label.set_text("")
-        self._set_albumart_icon("spark-face-worried", 200)
+        self.update_artwork_to_app_logo()
         self.waveform_peaks = []
         self.waveform_area.queue_draw()
         self.is_playing = False
@@ -565,35 +698,42 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         else:
             self.shuffle_btn.remove_css_class("suggested-action")
             self.shuffled_indices.clear()
+        self.update_queue_length_label()
         self._notify_mpris()
 
     def skip_track(self, forward=True):
         if not self.queue:
             return
 
+        if 0 <= self.current_track_index < len(self.queue):
+            self._mark_track_consumed(self.current_track_index)
+
         if self.shuffle_enabled and self.shuffled_indices:
             if self.current_track_index in self.shuffled_indices:
                 current_shuf_pos = self.shuffled_indices.index(self.current_track_index)
                 next_shuf_pos = current_shuf_pos + (1 if forward else -1)
-                
                 if 0 <= next_shuf_pos < len(self.shuffled_indices):
                     self.play_track_at_index(self.shuffled_indices[next_shuf_pos])
                     return
-            self.play_track_at_index(self.shuffled_indices[0])
-        else:
-            next_index = self.current_track_index + (1 if forward else -1)
-            #if 0 <= next_index < len(self.queue):
+            self.update_queue_length_label()
+            return
+
+        next_index = self.current_track_index + (1 if forward else -1)
+        if 0 <= next_index < len(self.queue):
             self.play_track_at_index(next_index)
+        else:
+            self.update_queue_length_label()
     
 
 
 
-    def add_track_to_queue(self, file_path, auto_play=True):
+    def add_track_to_queue(self, file_path):
         track_metadata = utils.get_track_metadata(file_path)
         waveform = utils.generate_track_waveform_shape(file_path)
        
         track_metadata["path"] = file_path
         track_metadata["waveform"] = waveform
+        track_metadata["uid"] = next(self._track_uid_counter)
         self.queue.append(track_metadata)
         new_index = len(self.queue) - 1
 
@@ -614,8 +754,6 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
 
         if self.current_track_index == -1:
             self.play_track_at_index(0)
-        elif not self.is_playing or auto_play:
-            self.play_track_at_index(new_index)
 
         self.determine_and_update_seek_options()
         self._notify_mpris()
@@ -633,10 +771,8 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         if not dropped_paths:
             return False
 
-        play_on_open = bool(self.config.get("play_on_open"))
 
-        for path in dropped_paths:
-            self.add_track_to_queue(path, auto_play=False)
+        self.enqueue_files(dropped_paths)
         return True
 
 
@@ -673,6 +809,7 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
                     random.shuffle(self.shuffled_indices)
                     self.shuffled_indices.insert(0, self.current_track_index)
 
+            self.update_queue_length_label()
             self.determine_and_update_seek_options()
             self._notify_mpris()
 
@@ -719,6 +856,8 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         if index < 0 or index >= len(self.queue):
             return
 
+        removed_track = self.queue[index]
+        self.consumed_track_ids.discard(removed_track["uid"])
         del self.queue[index]
         row = self.queue_listbox.get_row_at_index(index)
         if row:
@@ -735,6 +874,7 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
         elif index < self.current_track_index:
             self.current_track_index -= 1
 
+        self.update_queue_length_label()
         self.determine_and_update_seek_options()
         self._notify_mpris()
 
@@ -887,3 +1027,35 @@ class MusicPlayerWindow(Adw.ApplicationWindow):
 
     def _on_int_setting_changed(self, row, _pspec, key):
         self.config.set(key, int(round(row.get_value())))
+
+    def _track_duration_seconds(self, track: dict) -> float:
+        limit_ns = track.get("playable_duration_limit")
+        if limit_ns is None:
+            limit_ns = int(track.get("duration", 0.0) * Gst.SECOND)
+        return max(0.0, limit_ns / Gst.SECOND)
+
+    def _mark_track_consumed(self, index: int):
+        if 0 <= index < len(self.queue):
+            self.consumed_track_ids.add(self.queue[index]["uid"])
+
+    def _candidate_remaining_indices(self) -> list[int]:
+        """Return queue indices that still count as 'left' in the current play order."""
+        n = len(self.queue)
+        if n == 0:
+            return []
+
+        if self.shuffle_enabled and self.shuffled_indices:
+            order = [i for i in self.shuffled_indices if 0 <= i < n]
+            # Include any newly appended tracks not yet in shuffled_indices
+            seen = set(order)
+            for i in range(n):
+                if i not in seen:
+                    order.append(i)
+
+            if self.current_track_index in order:
+                pos = order.index(self.current_track_index)
+                return order[pos + 1 :]
+            return order
+
+        start = self.current_track_index + 1 if self.current_track_index >= 0 else 0
+        return list(range(start, n))

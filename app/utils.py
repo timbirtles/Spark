@@ -143,3 +143,5 @@ def get_dominant_color_from_art(art_path):
     except Exception as e:
         print(f"Error calculating artwork color profile: {e}")
         return default_rgb
+
+        

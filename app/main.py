@@ -103,15 +103,13 @@ class MusicPlayerApp(Adw.Application):
         self.do_activate()
         
         # Loop through incoming file vectors dropped onto application wrappers
-        for gfile in files:
-            file_path = gfile.get_path()
-            if file_path and file_path.lower().endswith(('.mp3', '.flac', '.wav', '.aac', '.m4a')):
-                auto_play = self.window.config.get("play_on_open")
-                if self.window.current_track_index == -1:
-                    self.window.clear_queue()
-                if auto_play:
-                    self.window.remove_track_from_queue(self.window.current_track_index)
-                self.window.add_track_to_queue(file_path, auto_play)
+        valid_paths = [
+            f.get_path()
+            for f in files
+            if f.get_path()
+            and f.get_path().lower().endswith(('.mp3', '.flac', '.wav', '.aac', '.m4a'))
+        ]
+        self.window.enqueue_files(valid_paths)
 
 if __name__ == "__main__":
     app = MusicPlayerApp()
